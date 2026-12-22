@@ -12,9 +12,11 @@ The application may:
 - Read process metadata from `/proc` for local attribution labels.
 - Launch NetHogs with the minimum packet-capture privilege required.
 - Render local terminal output and write local CSV session logs.
+- Send a signal to explicitly selected active PIDs after confirmation.
 
 It must not inspect packet payloads, transmit telemetry, modify network
-configuration, stop applications, or install packages automatically.
+configuration, signal a process without confirmation, or install packages
+automatically.
 
 ## Current layout
 
@@ -44,10 +46,12 @@ CLI/configuration
     -> collection (interface counters and NetHogs stream)
     -> attribution (PID metadata and application labels)
     -> presentation and CSV logging
+    -> confirmed process action
 ```
 
 Presentation must not initiate network capture. Attribution must not mutate
-processes. Collection must not format terminal output.
+processes. Collection must not format terminal output. Process actions may use
+only the PID set attached to the confirmed highlighted row.
 
 ## Correctness invariants
 
@@ -62,8 +66,12 @@ processes. Collection must not format terminal output.
    intervals where no process is attributable.
 7. Failure to detect an interface, dependency, or authorization exits with a
    specific actionable message rather than silently reporting zero usage.
-8. Application all-time totals survive restarts and each CSV/live session is
-   included at most once.
+8. Application all-time and local-calendar daily totals survive restarts; each
+   CSV/live session is included at most once in each aggregate.
+9. A selected row is visibly highlighted, and sending a signal requires a
+   second explicit confirmation action.
+10. Unattributed, non-positive, monitor, and collector PIDs are never signalled.
+11. Graceful `SIGTERM` is the default; `SIGKILL` requires a distinct force key.
 
 ## Privilege and privacy
 

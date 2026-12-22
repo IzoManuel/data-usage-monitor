@@ -8,12 +8,15 @@ import csv
 import datetime as dt
 import os
 import re
+import select
 import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import termios
 import time
+import tty
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +34,7 @@ ANSI_RED = "\033[31m"
 ANSI_YELLOW = "\033[33m"
 ANSI_GREEN = "\033[32m"
 ANSI_CYAN = "\033[36m"
+ANSI_REVERSE = "\033[7m"
 ANSI_RESET = "\033[0m"
 
 
@@ -222,6 +226,119 @@ def human_rate(bytes_per_second: float) -> str:
     return f"{human_bytes(bytes_per_second)}/s"
 
 
+def decode_terminal_keys(data: bytes) -> list[str]:
+    """Translate raw terminal input into the monitor's small action vocabulary."""
+    keys: list[str] = []
+    index = 0
+    while index < len(data):
+        if data[index:index + 3] == b"\x1b[A":
+            keys.append("up")
+            index += 3
+        elif data[index:index + 3] == b"\x1b[B":
+            keys.append("down")
+            index += 3
+        elif data[index:index + 1] in (b"\r", b"\n"):
+            keys.append("enter")
+            index += 1
+        elif data[index:index + 1] == b"\x1b":
+            keys.append("escape")
+            index += 1
+        else:
+            character = data[index:index + 1].decode(errors="ignore")
+            mapping = {"j": "down", "k": "up", "q": "quit", "K": "force"}
+            if character in mapping:
+                keys.append(mapping[character])
+            index += 1
+    return keys
+
+
+class TerminalController:
+    """Read navigation keys without blocking the live collector."""
+
+    def __init__(self) -> None:
+        self.enabled = sys.stdin.isatty()
+        self.fd: Optional[int] = None
+        self.settings: Optional[list] = None
+        self.blocking: Optional[bool] = None
+
+    def __enter__(self) -> "TerminalController":
+        if self.enabled:
+            self.fd = sys.stdin.fileno()
+            self.settings = termios.tcgetattr(self.fd)
+            self.blocking = os.get_blocking(self.fd)
+            tty.setcbreak(self.fd)
+            os.set_blocking(self.fd, False)
+        return self
+
+    def read_keys(self) -> list[str]:
+        if not self.enabled or self.fd is None:
+            return []
+        chunks = bytearray()
+        while select.select([self.fd], [], [], 0)[0]:
+            try:
+                chunk = os.read(self.fd, 64)
+            except BlockingIOError:
+                break
+            if not chunk:
+                break
+            chunks.extend(chunk)
+        return decode_terminal_keys(bytes(chunks))
+
+    def __exit__(self, _type: object, _value: object, _traceback: object) -> None:
+        if self.enabled and self.fd is not None and self.settings is not None:
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.settings)
+            if self.blocking is not None:
+                os.set_blocking(self.fd, self.blocking)
+
+
+def aggregate_processes(
+    process_rates: Dict[Tuple[str, int], Rate],
+) -> Tuple[Dict[str, Rate], Dict[str, set[int]]]:
+    app_rates: Dict[str, Rate] = defaultdict(Rate)
+    app_pids: Dict[str, set[int]] = defaultdict(set)
+    for (label, pid), rate in process_rates.items():
+        app_rates[label].upload_kib += rate.upload_kib
+        app_rates[label].download_kib += rate.download_kib
+        if pid > 0:
+            app_pids[label].add(pid)
+    return app_rates, app_pids
+
+
+def ranked_labels(
+    process_rates: Dict[Tuple[str, int], Rate], top: int
+) -> list[str]:
+    app_rates, _app_pids = aggregate_processes(process_rates)
+    return [
+        label
+        for label, _rate in sorted(
+            app_rates.items(),
+            key=lambda item: item[1].download_kib + item[1].upload_kib,
+            reverse=True,
+        )[:top]
+    ]
+
+
+def signal_processes(
+    pids: set[int], requested_signal: int, protected_pids: set[int]
+) -> Tuple[list[int], Dict[int, str]]:
+    signalled: list[int] = []
+    errors: Dict[int, str] = {}
+    for pid in sorted(pids):
+        if pid <= 0 or pid in protected_pids:
+            errors[pid] = "protected"
+            continue
+        try:
+            os.kill(pid, requested_signal)
+            signalled.append(pid)
+        except ProcessLookupError:
+            errors[pid] = "already exited"
+        except PermissionError:
+            errors[pid] = "permission denied"
+        except OSError as error:
+            errors[pid] = str(error)
+    return signalled, errors
+
+
 class HistoryStore:
     """Persistent exact and per-application totals across monitor sessions."""
 
@@ -252,6 +369,19 @@ class HistoryStore:
                 log_path TEXT UNIQUE,
                 source TEXT NOT NULL DEFAULT 'live'
             );
+            CREATE TABLE IF NOT EXISTS daily_totals (
+                day TEXT NOT NULL,
+                application TEXT NOT NULL,
+                download_bytes REAL NOT NULL DEFAULT 0,
+                upload_bytes REAL NOT NULL DEFAULT 0,
+                samples INTEGER NOT NULL DEFAULT 0,
+                last_seen TEXT NOT NULL,
+                PRIMARY KEY (day, application)
+            );
+            CREATE TABLE IF NOT EXISTS daily_imports (
+                log_path TEXT PRIMARY KEY,
+                imported_at TEXT NOT NULL
+            );
             """
         )
         self.connection.commit()
@@ -259,6 +389,12 @@ class HistoryStore:
     @staticmethod
     def timestamp() -> str:
         return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+    @staticmethod
+    def local_day(timestamp: Optional[str] = None) -> str:
+        if timestamp and len(timestamp) >= 10:
+            return timestamp[:10]
+        return dt.datetime.now().astimezone().date().isoformat()
 
     def _add_total(self, application: str, usage: Usage, timestamp: str) -> None:
         self.connection.execute(
@@ -282,22 +418,50 @@ class HistoryStore:
             ),
         )
 
+    def _add_daily(
+        self, day: str, application: str, usage: Usage, timestamp: str
+    ) -> None:
+        self.connection.execute(
+            """
+            INSERT INTO daily_totals (
+                day, application, download_bytes, upload_bytes, samples, last_seen
+            ) VALUES (?, ?, ?, ?, 1, ?)
+            ON CONFLICT(day, application) DO UPDATE SET
+                download_bytes = download_bytes + excluded.download_bytes,
+                upload_bytes = upload_bytes + excluded.upload_bytes,
+                samples = samples + 1,
+                last_seen = excluded.last_seen
+            """,
+            (
+                day,
+                application,
+                max(0.0, usage.download_bytes),
+                max(0.0, usage.upload_bytes),
+                timestamp,
+            ),
+        )
+
     def start_session(
         self, interface: str, log_path: Optional[Path], source: str = "live"
     ) -> int:
-        cursor = self.connection.execute(
-            """
-            INSERT INTO sessions (started_at, interface, log_path, source)
-            VALUES (?, ?, ?, ?)
-            """,
-            (
-                self.timestamp(),
-                interface,
-                str(log_path.resolve()) if log_path else None,
-                source,
-            ),
-        )
-        self.connection.commit()
+        timestamp = self.timestamp()
+        resolved_log = str(log_path.resolve()) if log_path else None
+        with self.connection:
+            cursor = self.connection.execute(
+                """
+                INSERT INTO sessions (started_at, interface, log_path, source)
+                VALUES (?, ?, ?, ?)
+                """,
+                (timestamp, interface, resolved_log, source),
+            )
+            if resolved_log:
+                self.connection.execute(
+                    """
+                    INSERT OR IGNORE INTO daily_imports (log_path, imported_at)
+                    VALUES (?, ?)
+                    """,
+                    (resolved_log, timestamp),
+                )
         return int(cursor.lastrowid)
 
     def record_sample(
@@ -305,8 +469,9 @@ class HistoryStore:
         session_id: int,
         exact_delta: Usage,
         app_deltas: Dict[str, Usage],
-    ) -> None:
+    ) -> str:
         timestamp = self.timestamp()
+        day = self.local_day(timestamp)
         with self.connection:
             self.connection.execute(
                 """
@@ -322,9 +487,12 @@ class HistoryStore:
                 ),
             )
             self._add_total(self.EXACT_LABEL, exact_delta, timestamp)
+            self._add_daily(day, self.EXACT_LABEL, exact_delta, timestamp)
             for application, usage in app_deltas.items():
                 if usage.download_bytes > 0 or usage.upload_bytes > 0:
                     self._add_total(application, usage, timestamp)
+                    self._add_daily(day, application, usage, timestamp)
+        return day
 
     def finish_session(self, session_id: int) -> None:
         with self.connection:
@@ -342,6 +510,20 @@ class HistoryStore:
             for application, download, upload in rows
         }
 
+    def daily_totals(self, day: Optional[str] = None) -> Dict[str, Usage]:
+        selected_day = day or self.local_day()
+        rows = self.connection.execute(
+            """
+            SELECT application, download_bytes, upload_bytes
+            FROM daily_totals WHERE day = ?
+            """,
+            (selected_day,),
+        )
+        return {
+            application: Usage(upload_bytes=upload, download_bytes=download)
+            for application, download, upload in rows
+        }
+
     def session_count(self) -> int:
         row = self.connection.execute("SELECT COUNT(*) FROM sessions").fetchone()
         return int(row[0]) if row else 0
@@ -352,10 +534,13 @@ class HistoryStore:
         imported = 0
         for path in sorted(log_dir.glob("data-usage-*.csv")):
             resolved = str(path.resolve())
-            known = self.connection.execute(
+            session_known = self.connection.execute(
                 "SELECT 1 FROM sessions WHERE log_path = ?", (resolved,)
             ).fetchone()
-            if known:
+            daily_known = self.connection.execute(
+                "SELECT 1 FROM daily_imports WHERE log_path = ?", (resolved,)
+            ).fetchone()
+            if session_known and daily_known:
                 continue
             try:
                 exact = Usage()
@@ -393,27 +578,40 @@ class HistoryStore:
                 continue
 
             timestamp = last_timestamp or self.timestamp()
+            day = self.local_day(first_timestamp or timestamp)
             with self.connection:
-                cursor = self.connection.execute(
-                    """
-                    INSERT INTO sessions (
-                        started_at, ended_at, interface, exact_download_bytes,
-                        exact_upload_bytes, log_path, source
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'csv-import')
-                    """,
-                    (
-                        first_timestamp or timestamp,
-                        timestamp,
-                        interface,
-                        exact.download_bytes,
-                        exact.upload_bytes,
-                        resolved,
-                    ),
-                )
-                self._add_total(self.EXACT_LABEL, exact, timestamp)
-                for application, usage in applications.items():
-                    self._add_total(application, usage, timestamp)
-            if cursor.lastrowid:
+                if not session_known:
+                    self.connection.execute(
+                        """
+                        INSERT INTO sessions (
+                            started_at, ended_at, interface, exact_download_bytes,
+                            exact_upload_bytes, log_path, source
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'csv-import')
+                        """,
+                        (
+                            first_timestamp or timestamp,
+                            timestamp,
+                            interface,
+                            exact.download_bytes,
+                            exact.upload_bytes,
+                            resolved,
+                        ),
+                    )
+                    self._add_total(self.EXACT_LABEL, exact, timestamp)
+                    for application, usage in applications.items():
+                        self._add_total(application, usage, timestamp)
+                if not daily_known:
+                    self._add_daily(day, self.EXACT_LABEL, exact, timestamp)
+                    for application, usage in applications.items():
+                        self._add_daily(day, application, usage, timestamp)
+                    self.connection.execute(
+                        """
+                        INSERT INTO daily_imports (log_path, imported_at)
+                        VALUES (?, ?)
+                        """,
+                        (resolved, self.timestamp()),
+                    )
+            if not session_known:
                 imported += 1
         return imported
 
@@ -504,18 +702,15 @@ def draw(
     interface_usage: Usage,
     process_rates: Dict[Tuple[str, int], Rate],
     app_usage: Dict[str, Usage],
-    all_time_usage: Dict[str, Usage],
+    today_usage: Dict[str, Usage],
     udp_enabled: bool,
     log_path: Optional[Path],
+    selected_label: Optional[str] = None,
+    pending_label: Optional[str] = None,
+    action_message: str = "",
 ) -> None:
     width = terminal_width()
-    app_rates: Dict[str, Rate] = defaultdict(Rate)
-    app_pids: Dict[str, set[int]] = defaultdict(set)
-    for (label, pid), rate in process_rates.items():
-        app_rates[label].upload_kib += rate.upload_kib
-        app_rates[label].download_kib += rate.download_kib
-        if pid:
-            app_pids[label].add(pid)
+    app_rates, app_pids = aggregate_processes(process_rates)
 
     ranked = sorted(
         app_rates.items(),
@@ -540,6 +735,12 @@ def draw(
         f"   ↑ {human_rate(interface_rate.upload_kib * 1024):>12}"
         f"      {ANSI_BOLD}SESSION{ANSI_RESET}  ↓ {human_bytes(interface_usage.download_bytes):>10}"
         f"   ↑ {human_bytes(interface_usage.upload_bytes):>10}"
+    )
+    today_exact = today_usage.get(HistoryStore.EXACT_LABEL, Usage())
+    lines.append(
+        f"{ANSI_BOLD}TODAY{ANSI_RESET}  ↓ {human_bytes(today_exact.download_bytes):>10}"
+        f"   ↑ {human_bytes(today_exact.upload_bytes):>10}"
+        f"      local date {HistoryStore.local_day()}"
     )
 
     total = interface_total_bytes
@@ -568,39 +769,44 @@ def draw(
         name_width = max(24, width - 75)
         lines.append(
             f"{'APPLICATION / PROCESS':<{name_width}} {'PID(S)':>11} "
-            f"{'DOWN NOW':>11} {'UP NOW':>11} {'SESSION':>12} {'ALL TIME':>12}"
+            f"{'DOWN NOW':>11} {'UP NOW':>11} {'SESSION':>12} {'TODAY':>12}"
         )
     else:
         name_width = max(20, width - 49)
         lines.append(
             f"{'APPLICATION / PROCESS':<{name_width}} "
-            f"{'DOWN':>10} {'UP':>10} {'SESSION':>11} {'ALL TIME':>11}"
+            f"{'DOWN':>10} {'UP':>10} {'SESSION':>11} {'TODAY':>11}"
         )
     lines.append("─" * width)
     if not ranked:
         lines.append(f"{ANSI_DIM}Waiting for network activity…{ANSI_RESET}")
     for label, rate in ranked:
         usage = app_usage[label]
-        historical = all_time_usage.get(label, Usage())
+        daily = today_usage.get(label, Usage())
         pids = ",".join(str(pid) for pid in sorted(app_pids[label])) or "-"
         session_total = usage.download_bytes + usage.upload_bytes
-        historical_total = historical.download_bytes + historical.upload_bytes
+        daily_total = daily.download_bytes + daily.upload_bytes
+        marker = ">" if label == selected_label else " "
+        display_label = f"{marker} {label}"
         if show_pids:
-            lines.append(
-                f"{clip(label, name_width):<{name_width}} {clip(pids, 11):>11} "
+            row = (
+                f"{clip(display_label, name_width):<{name_width}} {clip(pids, 11):>11} "
                 f"{human_rate(rate.download_kib * 1024):>11} "
                 f"{human_rate(rate.upload_kib * 1024):>11} "
                 f"{human_bytes(session_total):>12} "
-                f"{human_bytes(historical_total):>12}"
+                f"{human_bytes(daily_total):>12}"
             )
         else:
-            lines.append(
-                f"{clip(label, name_width):<{name_width}} "
+            row = (
+                f"{clip(display_label, name_width):<{name_width}} "
                 f"{human_rate(rate.download_kib * 1024):>10} "
                 f"{human_rate(rate.upload_kib * 1024):>10} "
                 f"{human_bytes(session_total):>11} "
-                f"{human_bytes(historical_total):>11}"
+                f"{human_bytes(daily_total):>11}"
             )
+        if label == selected_label:
+            row = f"{ANSI_REVERSE}{row:<{width}}{ANSI_RESET}"
+        lines.append(row)
 
     lines.append("─" * width)
     protocol_note = "TCP + UDP" if udp_enabled else "TCP only in installed NetHogs"
@@ -612,10 +818,23 @@ def draw(
         lines.append(
             f"{ANSI_YELLOW}Note: browser QUIC/UDP may appear only in exact totals, not under an app.{ANSI_RESET}"
         )
+    if pending_label:
+        pending_pids = ",".join(str(pid) for pid in sorted(app_pids[pending_label])) or "none"
+        lines.append(
+            f"{ANSI_YELLOW}{ANSI_BOLD}CONFIRM:{ANSI_RESET}{ANSI_YELLOW} "
+            f"Terminate {pending_label!r} PID(s) {pending_pids}? "
+            f"Enter = SIGTERM, Shift+K = SIGKILL, Esc = cancel.{ANSI_RESET}"
+        )
+    elif action_message:
+        lines.append(f"{ANSI_CYAN}{action_message}{ANSI_RESET}")
     if log_path:
         lines.append(f"{ANSI_DIM}Log: {log_path} | Ctrl+C to stop{ANSI_RESET}")
     else:
         lines.append(f"{ANSI_DIM}Logging disabled | Ctrl+C to stop{ANSI_RESET}")
+    lines.append(
+        f"{ANSI_DIM}Controls: ↑/↓ or j/k select | Enter choose/confirm | "
+        f"Esc cancel | q quit{ANSI_RESET}"
+    )
 
     sys.stdout.write("\n".join(lines) + "\n")
     sys.stdout.flush()
@@ -632,6 +851,7 @@ def start_nethogs(interface: str, interval: float, catch_all: bool) -> subproces
     command.append(interface)
     return subprocess.Popen(
         command,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -672,8 +892,100 @@ def main() -> int:
     session_id = history.start_session(interface, log_path)
 
     app_usage: Dict[str, Usage] = defaultdict(Usage)
-    all_time_usage: Dict[str, Usage] = defaultdict(Usage, history.totals())
+    today_day = history.local_day()
+    today_usage: Dict[str, Usage] = defaultdict(
+        Usage, history.daily_totals(today_day)
+    )
     current_rows: Dict[Tuple[str, int], Rate] = {}
+    latest_rows: Dict[Tuple[str, int], Rate] = {}
+    latest_interface_rate = Rate()
+    latest_interface_usage = Usage()
+    latest_sample_seconds = args.interval
+    has_snapshot = False
+    selected_index = 0
+    pending_label: Optional[str] = None
+    action_message = ""
+
+    def current_selection() -> Optional[str]:
+        labels = ranked_labels(latest_rows, args.top)
+        if not labels:
+            return None
+        return labels[min(selected_index, len(labels) - 1)]
+
+    def redraw() -> None:
+        if not has_snapshot:
+            return
+        draw(
+            args,
+            interface,
+            started,
+            latest_sample_seconds,
+            latest_interface_rate,
+            latest_interface_usage,
+            latest_rows,
+            app_usage,
+            today_usage,
+            catch_all,
+            log_path,
+            current_selection(),
+            pending_label,
+            action_message,
+        )
+
+    def perform_action(label: str, requested_signal: int) -> None:
+        nonlocal pending_label, action_message
+        _rates, app_pids = aggregate_processes(latest_rows)
+        pids = app_pids.get(label, set())
+        protected = {os.getpid(), process.pid}
+        signalled, errors = signal_processes(pids, requested_signal, protected)
+        signal_name = signal.Signals(requested_signal).name
+        if signalled:
+            action_message = (
+                f"Sent {signal_name} to {label!r}, PID(s) "
+                f"{','.join(str(pid) for pid in signalled)}."
+            )
+        elif errors:
+            details = ", ".join(f"{pid}: {reason}" for pid, reason in errors.items())
+            action_message = f"Could not signal {label!r}: {details}."
+        else:
+            action_message = f"No active PID is available for {label!r}."
+        pending_label = None
+
+    def handle_key(key: str) -> None:
+        nonlocal selected_index, pending_label, action_message
+        labels = ranked_labels(latest_rows, args.top)
+        if key == "quit":
+            raise KeyboardInterrupt
+        if key == "escape":
+            pending_label = None
+            action_message = "Action cancelled."
+            return
+        if key in {"up", "down"}:
+            if labels:
+                step = -1 if key == "up" else 1
+                selected_index = (selected_index + step) % len(labels)
+                pending_label = None
+                action_message = ""
+            return
+        label = current_selection()
+        if key == "enter":
+            if label is None:
+                action_message = "No active application row is available."
+                return
+            _rates, app_pids = aggregate_processes(latest_rows)
+            if not app_pids.get(label):
+                pending_label = None
+                action_message = (
+                    f"{label!r} is unattributed and has no PID that can be terminated."
+                )
+            elif pending_label == label:
+                perform_action(label, signal.SIGTERM)
+            else:
+                pending_label = label
+                action_message = ""
+            return
+        if key == "force" and pending_label:
+            perform_action(pending_label, signal.SIGKILL)
 
     stop_requested = False
 
@@ -686,9 +998,17 @@ def main() -> int:
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
+    terminal = TerminalController()
+    terminal.__enter__()
 
     try:
         for raw_line in process.stdout:
+            keys = terminal.read_keys()
+            for key in keys:
+                handle_key(key)
+            if keys:
+                redraw()
+
             line = raw_line.strip()
             if line != "Refreshing:":
                 parsed = parse_nethogs_line(line)
@@ -723,18 +1043,31 @@ def main() -> int:
                 app_deltas[label].download_bytes += download_delta
 
             exact_delta = Usage(upload_bytes=tx_delta, download_bytes=rx_delta)
-            history.record_sample(session_id, exact_delta, app_deltas)
-            all_time_usage[HistoryStore.EXACT_LABEL].upload_bytes += tx_delta
-            all_time_usage[HistoryStore.EXACT_LABEL].download_bytes += rx_delta
-            for label, usage in app_deltas.items():
-                all_time_usage[label].upload_bytes += usage.upload_bytes
-                all_time_usage[label].download_bytes += usage.download_bytes
+            sample_day = history.record_sample(session_id, exact_delta, app_deltas)
+            if sample_day != today_day:
+                today_day = sample_day
+                today_usage = defaultdict(Usage, history.daily_totals(today_day))
+            else:
+                today_usage[HistoryStore.EXACT_LABEL].upload_bytes += tx_delta
+                today_usage[HistoryStore.EXACT_LABEL].download_bytes += rx_delta
+                for label, usage in app_deltas.items():
+                    today_usage[label].upload_bytes += usage.upload_bytes
+                    today_usage[label].download_bytes += usage.download_bytes
 
-            draw(
-                args, interface, started, sample_seconds, interface_rate,
-                interface_usage, current_rows, app_usage, all_time_usage,
-                catch_all, log_path
-            )
+            latest_rows = current_rows.copy()
+            latest_interface_rate = interface_rate
+            latest_interface_usage = interface_usage
+            latest_sample_seconds = sample_seconds
+            has_snapshot = True
+            labels = ranked_labels(latest_rows, args.top)
+            if labels:
+                selected_index = min(selected_index, len(labels) - 1)
+            else:
+                selected_index = 0
+            if pending_label and pending_label not in labels:
+                pending_label = None
+                action_message = "The selected process is no longer active."
+            redraw()
 
             if log_writer:
                 timestamp = dt.datetime.now().astimezone().isoformat(timespec="seconds")
@@ -768,6 +1101,7 @@ def main() -> int:
         # collector. Ignore repeats while the first interrupt performs cleanup.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        terminal.__exit__(None, None, None)
         sys.stdout.write(ANSI_SHOW_CURSOR + ANSI_RESET + "\n")
         sys.stdout.flush()
         if process.poll() is None:

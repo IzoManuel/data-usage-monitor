@@ -1,6 +1,6 @@
 # AGENTS.md
 
-StructureSpec: v0.1
+StructureSpec: v0.2
 StructureSpecPath: ./CODE_STRUCTURE.md
 
 When editing or adding code in this repository:
@@ -13,10 +13,14 @@ When editing or adding code in this repository:
   per-process accounting is an estimate and must be labelled as such.
 - Never hide unattributed traffic or substitute attributed totals for exact
   interface totals.
-- Persist all-session totals transactionally in the local SQLite history store;
-  importing or reopening history must never double-count a session.
+- Persist all-session and local-calendar daily totals transactionally in the
+  local SQLite history store; importing or reopening history must never
+  double-count a session.
 - Keep privilege scope minimal. Only the packet collector may run through
   `sudo`; parsing, rendering, logging, and configuration must run as the user.
+- Process actions require a highlighted row plus explicit confirmation. Protect
+  monitor/collector PIDs, reject unattributed rows, prefer `SIGTERM`, and expose
+  every success or failure in the terminal.
 - Do not make background internet requests, upload telemetry, or record packet
   contents, URLs, credentials, or browsing history.
 - Prefer a failing executable example before changing behavior. Every bug fix

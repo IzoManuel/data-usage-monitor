@@ -6,15 +6,15 @@ are consuming a limited mobile-data connection.
 It displays:
 
 - Exact live download/upload speed for the active network interface.
-- Exact downloaded/uploaded data since the monitor started.
-- Ranked per-application rates and estimated session totals.
+- Exact downloaded/uploaded data for the current session and local calendar day.
+- Ranked per-application rates with estimated session and daily totals.
 - Process IDs for investigating or stopping a specific process.
 - Separate labels for browser renderers, browser extensions, VS Code extension
   processes, language servers, Codex Desktop, and ordinary applications when
   Linux exposes enough information.
 - Optional session-budget tracking and a high-usage warning.
 - A timestamped CSV log for reviewing what consumed data later.
-- Persistent per-application totals across every recorded session.
+- Persistent daily and all-time per-application totals across restarts.
 
 ## Collector dependency
 
@@ -84,14 +84,35 @@ See every option:
 ./data-watch --help
 ```
 
+## Interactive controls
+
+The selected application row is highlighted across the full terminal width.
+The controls are repeated at the bottom of every refreshed screen.
+
+- `↑` / `↓` or `k` / `j`: move the highlighted selection.
+- `Enter`: choose the selected row and show its exact active PID set.
+- `Enter` again: send `SIGTERM` for a graceful shutdown.
+- `Shift+K` after confirmation: send `SIGKILL` when graceful shutdown fails.
+- `Esc`: cancel the pending action.
+- `q` or `Ctrl+C`: exit the monitor.
+
+No process is signalled from a single accidental key press. Unattributed rows
+cannot be terminated because they have no PID. The monitor and collector PIDs
+are protected, and permission/already-exited failures are displayed instead of
+being hidden.
+
 ## Reading the display
 
 - **NOW** comes directly from the Wi-Fi interface and is the authoritative
   current rate.
 - **SESSION** beside NOW is the authoritative amount transferred since startup.
+- **TODAY** is the authoritative interface total for the current local calendar
+  day. It is stored in SQLite and continues across monitor restarts.
 - Application rows are NetHogs estimates. They identify the likely consumer.
 - **SESSION** is that application's estimated total in the current run.
-- **ALL TIME** is that application's estimated total across recorded runs.
+- **TODAY** is that application's estimated total for the current local day,
+  including earlier monitor sessions from the same day.
+- `./data-watch --summary` shows all-time totals across every recorded session.
 - **Per-app estimate coverage** compares attributed application data with the
   exact interface total. Low coverage means some traffic could not be assigned.
 - Logs are saved under `logs/`. Every interval includes an `[exact interface
@@ -112,7 +133,8 @@ Linux usually attributes Chromium-family traffic to a shared browser network
 process. The monitor may distinguish a renderer or extension process, but it
 cannot reliably name the exact browser tab or website. Use the browser's own
 task manager (`Shift+Esc` in Brave/Chrome) after the monitor identifies the
-browser.
+browser. Terminating a browser network-service process may cause the browser to
+restart that subprocess; close or terminate the full browser when appropriate.
 
 VS Code extensions that run their own executable under
 `~/.vscode/extensions/` are labelled by extension ID. Extensions sharing VS

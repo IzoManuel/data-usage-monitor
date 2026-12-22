@@ -1,12 +1,17 @@
 import argparse
 import contextlib
 import io
+import os
+import pty
 import runpy
+import select
+import subprocess
 import tempfile
 import time
 import unittest
 from collections import defaultdict
 from pathlib import Path
+from unittest import mock
 
 
 APP_PATH = Path(__file__).resolve().parents[1] / "data-watch"
@@ -83,6 +88,8 @@ class FormattingTests(unittest.TestCase):
                 ),
                 False,
                 Path("/tmp/example.csv"),
+                "Brave",
+                "Brave",
             )
 
         rendered = output.getvalue()
@@ -91,7 +98,139 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("2.0 MiB/s", rendered)
         self.assertIn("HIGH USAGE", rendered)
         self.assertIn("TCP only", rendered)
-        self.assertIn("ALL TIME", rendered)
+        self.assertIn("TODAY", rendered)
+        self.assertIn(APP["ANSI_REVERSE"], rendered)
+        self.assertIn("CONFIRM", rendered)
+        self.assertIn("Enter = SIGTERM", rendered)
+        self.assertIn("Controls:", rendered)
+        self.assertIn("Controls:", rendered.rstrip().splitlines()[-1])
+
+
+class InteractionTests(unittest.TestCase):
+    def test_decodes_navigation_and_action_keys(self):
+        keys = APP["decode_terminal_keys"](b"\x1b[A\x1b[Bjk\rKq\x1b")
+
+        self.assertEqual(
+            keys,
+            ["up", "down", "down", "up", "enter", "force", "quit", "escape"],
+        )
+
+    def test_signals_only_unprotected_positive_pids(self):
+        with mock.patch.object(APP["os"], "kill") as kill:
+            signalled, errors = APP["signal_processes"](
+                {0, 101, 202}, APP["signal"].SIGTERM, {202}
+            )
+
+        self.assertEqual(signalled, [101])
+        self.assertEqual(errors, {0: "protected", 202: "protected"})
+        kill.assert_called_once_with(101, APP["signal"].SIGTERM)
+
+    def test_unattributed_rows_have_no_actionable_pid(self):
+        _rates, pids = APP["aggregate_processes"](
+            {("Unattributed UDP", 0): Rate(upload_kib=1, download_kib=2)}
+        )
+
+        self.assertEqual(pids["Unattributed UDP"], set())
+
+
+class InteractiveIntegrationTests(unittest.TestCase):
+    @staticmethod
+    def read_until(fd, expected, timeout=5):
+        deadline = time.monotonic() + timeout
+        output = bytearray()
+        while time.monotonic() < deadline:
+            ready, _write, _error = select.select([fd], [], [], 0.1)
+            if ready:
+                try:
+                    output.extend(os.read(fd, 65536))
+                except OSError:
+                    break
+            if expected in output:
+                return bytes(output)
+        raise AssertionError(
+            f"Timed out waiting for {expected!r}; output was {bytes(output)!r}"
+        )
+
+    def test_enter_confirmation_terminates_selected_disposable_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_sudo = fake_bin / "sudo"
+            fake_sudo.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"-v\" ]; then exit 0; fi\n"
+                "if [ \"$1\" = \"-n\" ]; then shift; fi\n"
+                "exec \"$@\"\n",
+                encoding="utf-8",
+            )
+            fake_sudo.chmod(0o755)
+            fake_nethogs = fake_bin / "nethogs"
+            fake_nethogs.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys, time\n"
+                "if '-h' in sys.argv:\n"
+                "    print('-C : capture TCP and UDP')\n"
+                "    raise SystemExit(0)\n"
+                "pid = os.environ['DATA_WATCH_TEST_PID']\n"
+                "uid = os.getuid()\n"
+                "while True:\n"
+                "    print('Refreshing:', flush=True)\n"
+                "    print(f'/usr/bin/sleep/{pid}/{uid} 0.000 10.000', flush=True)\n"
+                "    time.sleep(0.1)\n",
+                encoding="utf-8",
+            )
+            fake_nethogs.chmod(0o755)
+
+            target = subprocess.Popen(["sleep", "30"])
+            master, slave = pty.openpty()
+            environment = os.environ.copy()
+            environment["PATH"] = f"{fake_bin}:{environment['PATH']}"
+            environment["DATA_WATCH_TEST_PID"] = str(target.pid)
+            monitor = subprocess.Popen(
+                [
+                    str(APP_PATH),
+                    "--interface", "lo",
+                    "--interval", "1",
+                    "--no-log",
+                    "--log-dir", str(root / "logs"),
+                    "--history-db", str(root / "usage.sqlite3"),
+                ],
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                env=environment,
+                close_fds=True,
+            )
+            os.close(slave)
+            try:
+                initial = self.read_until(
+                    master, APP["ANSI_REVERSE"].encode() + b"> sleep"
+                )
+                self.assertIn(b"sleep", initial)
+                self.assertIn(APP["ANSI_REVERSE"].encode(), initial)
+
+                os.write(master, b"\r")
+                confirmation = self.read_until(master, b"CONFIRM:")
+                self.assertIn(str(target.pid).encode(), confirmation)
+
+                os.write(master, b"\r")
+                target.wait(timeout=5)
+                self.assertEqual(target.returncode, -APP["signal"].SIGTERM)
+
+                action = self.read_until(master, b"Sent SIGTERM")
+                self.assertIn(str(target.pid).encode(), action)
+                os.write(master, b"q")
+                monitor.wait(timeout=5)
+                self.assertEqual(monitor.returncode, 0)
+            finally:
+                if target.poll() is None:
+                    target.terminate()
+                    target.wait(timeout=2)
+                if monitor.poll() is None:
+                    monitor.terminate()
+                    monitor.wait(timeout=2)
+                os.close(master)
 
 
 class HistoryTests(unittest.TestCase):
@@ -116,7 +255,53 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(
                 totals[APP["HistoryStore"].EXACT_LABEL].download_bytes, 20
             )
+            daily = reopened.daily_totals()
+            self.assertEqual(daily["Brave"].download_bytes, 10)
+            self.assertEqual(daily["Brave"].upload_bytes, 4)
+            self.assertEqual(
+                daily[APP["HistoryStore"].EXACT_LABEL].download_bytes, 20
+            )
+            second_session = reopened.start_session("wlp2s0", None)
+            reopened.record_sample(
+                second_session,
+                Usage(upload_bytes=2, download_bytes=10),
+                {"Brave": Usage(upload_bytes=1, download_bytes=5)},
+            )
+            accumulated = reopened.daily_totals()
+            self.assertEqual(accumulated["Brave"].download_bytes, 15)
+            self.assertEqual(
+                accumulated[APP["HistoryStore"].EXACT_LABEL].download_bytes, 30
+            )
             reopened.close()
+
+    def test_daily_totals_are_separated_at_local_date_rollover(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = APP["HistoryStore"](Path(directory) / "usage.sqlite3")
+            session_id = store.start_session("wlp2s0", None)
+            with mock.patch.object(
+                store, "timestamp", return_value="2026-12-22T23:59:59+03:00"
+            ):
+                store.record_sample(
+                    session_id,
+                    Usage(download_bytes=20),
+                    {"Brave": Usage(download_bytes=10)},
+                )
+            with mock.patch.object(
+                store, "timestamp", return_value="2026-12-23T00:00:01+03:00"
+            ):
+                store.record_sample(
+                    session_id,
+                    Usage(download_bytes=8),
+                    {"Brave": Usage(download_bytes=4)},
+                )
+
+            self.assertEqual(
+                store.daily_totals("2026-12-22")["Brave"].download_bytes, 10
+            )
+            self.assertEqual(
+                store.daily_totals("2026-12-23")["Brave"].download_bytes, 4
+            )
+            store.close()
 
     def test_existing_csv_is_imported_only_once(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -137,6 +322,11 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(store.import_csv_logs(logs), 0)
             self.assertEqual(store.session_count(), 1)
             self.assertEqual(store.totals()["Brave"].download_bytes, 10)
+            daily = store.daily_totals("2026-12-22")
+            self.assertEqual(daily["Brave"].download_bytes, 10)
+            self.assertEqual(
+                daily[APP["HistoryStore"].EXACT_LABEL].download_bytes, 20
+            )
             store.close()
 
 
